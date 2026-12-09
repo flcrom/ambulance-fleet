@@ -27,7 +27,7 @@ export class FleetStore extends DurableObject<Env> {
  private loginLimiter=new RateLimiter(10,.05);
  constructor(ctx: DurableObjectState, env: Env) {
   super(ctx,env); this.sql=ctx.storage.sql;
-  this.sql.exec(`CREATE TABLE IF NOT EXISTS vehicles(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS pings(event_id TEXT PRIMARY KEY, vehicle_id TEXT NOT NULL, recorded_at TEXT NOT NULL, data TEXT NOT NULL); CREATE INDEX IF NOT EXISTS ping_history ON pings(vehicle_id,recorded_at DESC); CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, vehicle_id TEXT NOT NULL, kind TEXT NOT NULL, active INTEGER NOT NULL, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS routes(key TEXT PRIMARY KEY, data TEXT NOT NULL);`);
+  this.sql.exec(`CREATE TABLE IF NOT EXISTS vehicles(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS pings(event_id TEXT PRIMARY KEY, vehicle_id TEXT NOT NULL, recorded_at TEXT NOT NULL, data TEXT NOT NULL); CREATE INDEX IF NOT EXISTS ping_history ON pings(vehicle_id,recorded_at DESC); CREATE TABLE IF NOT EXISTS alerts(id TEXT PRIMARY KEY, vehicle_id TEXT NOT NULL, kind TEXT NOT NULL, active INTEGER NOT NULL, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS routes(key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE INDEX IF NOT EXISTS alerts_vehicle ON alerts(vehicle_id); CREATE INDEX IF NOT EXISTS alerts_active ON alerts(active);`);
  }
  private rows<T>(query:string,...args:(string|number)[]):T[] { return this.sql.exec(query,...args).toArray().map(row=>JSON.parse(row.data as string) as T); }
  private metaGet(key:string):string|undefined{return this.sql.exec('SELECT value FROM meta WHERE key=?',key).toArray()[0]?.value as string|undefined;}
@@ -71,6 +71,8 @@ export class FleetStore extends DurableObject<Env> {
   const tick=Math.floor(nowMs/5000);
   const previous=this.metaGet('demo_tick');
   if(previous&&Number(previous)===tick)return;
+  // Bound the alerts table on the demo path too: every snapshot scans it per vehicle.
+  if(tick%12===0)this.sql.exec("DELETE FROM alerts WHERE rowid < (SELECT rowid FROM alerts ORDER BY rowid DESC LIMIT 1 OFFSET 199)");
   const raw=this.metaGet('sim_state');
   const state:SimState=raw?JSON.parse(raw):initialState(nowMs);
   const events=await advance(state,nowMs,this.demoRouter);
@@ -275,6 +277,8 @@ export class FleetStore extends DurableObject<Env> {
   if(fleetId==='demo-standin')await this.refreshFeed();
   if(fleetId)await this.broadcast(fleetId);
   this.sql.exec('DELETE FROM pings WHERE recorded_at<?',new Date(Date.now()-7*86400000).toISOString());
+  // Keep the alerts table bounded: it is scanned per vehicle on every snapshot, so unbounded growth multiplies rows read.
+  this.sql.exec("DELETE FROM alerts WHERE active=0 AND rowid NOT IN (SELECT rowid FROM alerts ORDER BY rowid DESC LIMIT 200)");
   this.sql.exec("UPDATE alerts SET active=0 WHERE active=1 AND json_extract(data,'$.acknowledged_at') IS NOT NULL");
   if(Array.from(this.sockets).length)await this.ctx.storage.setAlarm(Date.now()+5000);
  }
